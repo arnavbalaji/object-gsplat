@@ -1,0 +1,3 @@
+CUDA_VISIBLE_DEVICES=1 python simple_trainer.py default --data_dir ../../vggt/cup_space_needle_batched_100 --data_factor 1  --result_dir ./results/cup_space_needle_batched_100 --pose_opt --max_steps 80000
+CUDA_VISIBLE_DEVICES=1 python simple_trainer.py default --data_dir ../../vggt/cup_space_needle_batched_50 --data_factor 1  --result_dir ./results/cup_space_needle_batched_50 --pose_opt --max_steps 80000
+CUDA_VISIBLE_DEVICES=1 python simple_trainer.py default --data_dir ../../vggt/cup_space_needle_batched_75 --data_factor 1  --result_dir ./results/cup_space_needle_batched_75 --pose_opt --max_steps 80000
