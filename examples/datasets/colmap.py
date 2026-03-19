@@ -74,6 +74,8 @@ class Parser:
         if not os.path.exists(colmap_dir):
             colmap_dir = os.path.join(data_dir, "sparse/1/")  # TEMP FIX
         if not os.path.exists(colmap_dir):
+            colmap_dir = os.path.join(data_dir, "sparse/0/")  # TEMP FIX
+        if not os.path.exists(colmap_dir):
             colmap_dir = os.path.join(data_dir, "sparse")  # TEMP FIX
         if not os.path.exists(colmap_dir):
             colmap_dir = data_dir

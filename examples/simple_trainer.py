@@ -502,7 +502,7 @@ class Runner:
                 mode="training",
             )
 
-        wandb.init(project=cfg.wandb_project, name=cfg.wandb_name, resume="allow")
+        wandb.init(project=cfg.wandb_project, name=cfg.wandb_name, resume="allow", settings=wandb.Settings(init_timeout=180))
         wandb.config.update({"gsplat": vars(cfg)}, allow_val_change=True)
 
     def rasterize_splats(

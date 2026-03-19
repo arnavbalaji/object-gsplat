@@ -134,3 +134,8 @@ events*
 *.json
 *.yaml
 *.wandb
+*.bin
+*.schedule
+*.csv
+*.mp4
+*.sh
