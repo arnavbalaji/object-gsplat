@@ -82,8 +82,16 @@ def build_dense_segment(
     if len(start_matches) > 0:
         start_i = int(start_matches[0])
     elif len(start_matches) == 0:
-        start_i = find_next_valid_frame(image_names, start_name)
-        if start_i is None or (int(image_names[start_i][:-4]) - int(start_name[:-4])) > 100:
+        target_id = int(start_name[:-4])
+        next_i = find_next_valid_frame(image_names, start_name)
+        prev_i = find_prev_valid_frame(image_names, start_name)
+        next_dist = abs(int(image_names[next_i][:-4]) - target_id) if next_i is not None else float('inf')
+        prev_dist = abs(int(image_names[prev_i][:-4]) - target_id) if prev_i is not None else float('inf')
+        if prev_dist <= next_dist:
+            start_i = prev_i
+        else:
+            start_i = next_i
+        if start_i is None or min(next_dist, prev_dist) > 100:
             print("Skipping segment with no valid start frame within 100 frames.")
             return [], [], None, None, None, None
 
