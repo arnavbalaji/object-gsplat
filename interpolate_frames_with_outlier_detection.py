@@ -67,6 +67,9 @@ def build_dense_segment(
     end_name: str,
     outlier_indices: set,
     interpolate_to_end: bool,
+    demo_lo: int = -10**9,
+    demo_hi: int = 10**9,
+    interpolate_back: int = 0,
 ):
     """
     Returns:
@@ -77,18 +80,48 @@ def build_dense_segment(
       last_valid_i: int (last keyframe index used for interpolation/hold)
       desired_end_frame: int
     """
+    # demo window is half-open [demo_lo, demo_hi): demo_start of next demo == demo_end of current.
+    def _in_demo(idx):
+        return idx is not None and demo_lo <= int(frame_ids[idx]) < demo_hi
+
+    # For start-frame fallback, allow pre-il-padding frames up to
+    # `interpolate_back` before demo_lo. Lets a frame just before il_start
+    # (registered by COLMAP's pre-il man window) serve as the anchor, which
+    # the downstream back-extrap path then uses to fill in the gap.
+    def _in_fallback_window(idx):
+        return (
+            idx is not None
+            and (demo_lo - max(0, interpolate_back)) <= int(frame_ids[idx]) < demo_hi
+        )
+
     # --- start must exist ---
+    target_id = int(start_name[:-4])  # requested start frame id (used for back-extrap)
+    used_fallback_start = False
     start_matches = np.where(image_names == start_name)[0]
     if len(start_matches) > 0:
         start_i = int(start_matches[0])
-    elif len(start_matches) == 0:
-        start_i = find_next_valid_frame(image_names, start_name)
-        if start_i is None or (int(image_names[start_i][:-4]) - int(start_name[:-4])) > 100:
-            print("Skipping segment with no valid start frame within 100 frames.")
+        if not _in_demo(start_i):
+            print(f"Skipping segment: exact-match start_i frame {int(frame_ids[start_i])} "
+                  f"outside demo window [{demo_lo}, {demo_hi}).")
             return [], [], None, None, None, None
+    elif len(start_matches) == 0:
+        # Trim to the closest in-demo (with pre-il extension), non-outlier index.
+        # The pre-il extension lets a registered frame just before il_start
+        # serve as the anchor; back-extrapolation then fills the gap.
+        candidates = [
+            i for i in range(len(image_names))
+            if _in_fallback_window(i) and i not in outlier_indices
+        ]
+        if not candidates:
+            print(f"Skipping segment: no valid (non-outlier, in-demo) start frame "
+                  f"in demo window [{demo_lo - max(0, interpolate_back)}, {demo_hi}) for {start_name}.")
+            return [], [], None, None, None, None
+        start_i = min(candidates, key=lambda i: abs(int(frame_ids[i]) - target_id))
+        used_fallback_start = True
+        print(f"  fallback start (trimmed): requested={start_name} -> resolved={image_names[start_i]} (idx={start_i})")
 
     if start_i in outlier_indices:
-        print(f"Skipping segment: start index {start_i} ({start_name}) is an outlier.")
+        print(f"Skipping segment: exact-match start index {start_i} ({image_names[start_i]}) is an outlier.")
         return [], [], None, None, None, None
 
     # desired end frame id ALWAYS comes from end_name
@@ -98,17 +131,24 @@ def build_dense_segment(
     end_matches = np.where(image_names == end_name)[0]
     if len(end_matches) > 0:
         end_i = int(end_matches[0])
+        if not _in_demo(end_i):
+            end_i = None  # exact-match end fell outside this demo's window; fall back below
     else:
         end_i = None
-        if not interpolate_to_end:
-            end_i = find_prev_valid_frame(image_names, end_name)
-            if end_i is None:
-                return [], [], None, None, None, None
-            print("Using next valid frame before end_name:", image_names[end_i])
-            desired_end_frame = int(get_frame_id_from_name(image_names[end_i]))
+    if end_i is None and not interpolate_to_end:
+        cand = find_prev_valid_frame(image_names, end_name)
+        if not _in_demo(cand):
+            return [], [], None, None, None, None
+        end_i = cand
+        print("Using next valid frame before end_name:", image_names[end_i])
+        desired_end_frame = int(get_frame_id_from_name(image_names[end_i]))
 
-    # find last available index with frame_id <= desired_end_frame
-    pos = int(np.searchsorted(frame_ids, desired_end_frame, side="right") - 1)
+    # find last available index with frame_id <= min(desired_end_frame, demo_hi - 1)
+    capped_end = min(desired_end_frame, demo_hi - 1)
+    pos = int(np.searchsorted(frame_ids, capped_end, side="right") - 1)
+    # ensure pos still falls inside demo window
+    if pos >= 0 and not _in_demo(pos):
+        pos = -1
     if pos < start_i:
         print(
             f"Skipping segment: desired_end_frame={desired_end_frame} is before "
@@ -130,6 +170,58 @@ def build_dense_segment(
 
     seg_frames = []
     seg_Ts = []
+
+    # --- Optional back-extrapolation when start_name was resolved via fallback ---
+    # If the requested start frame is BEFORE the first registered frame in the
+    # demo window, prepend up to `interpolate_back` poses extrapolated linearly
+    # backward using the slope from the first two non-outlier keyframes.
+    if used_fallback_start and interpolate_back > 0:
+        f_start = int(frame_ids[start_i])
+        if target_id < f_start:
+            # find next non-outlier keyframe after start_i for slope
+            nxt = start_i + 1
+            while nxt <= last_valid_i and nxt in outlier_indices:
+                nxt += 1
+            if nxt <= last_valid_i:
+                f0 = f_start
+                f1 = int(frame_ids[nxt])
+                T0 = camtoworlds[start_i]
+                T1 = camtoworlds[nxt]
+                gap = f1 - f0
+                back_n = min(interpolate_back, f_start - target_id)
+                # We treat alpha=0 → T0, alpha=1 → T1, and use NEGATIVE alpha
+                # for backward extrapolation. interpolate_cam2world does slerp
+                # for alpha in (0,1), so we manually compose the extrapolation.
+                from interpolation_utils import (
+                    rotmat_to_quat, quat_to_rotmat, slerp,
+                )
+                R0, t0 = T0[:3,:3], T0[:3,3]
+                R1, t1 = T1[:3,:3], T1[:3,3]
+                q0 = rotmat_to_quat(R0)
+                q1 = rotmat_to_quat(R1)
+                # generate frames f_start - back_n .. f_start - 1
+                back_frames = list(range(f_start - back_n, f_start))
+                back_Ts = []
+                for f in back_frames:
+                    a = (f - f0) / float(gap)   # negative since f < f0
+                    # Extrapolate translation linearly
+                    ti = (1.0 - a) * t0 + a * t1
+                    # Extrapolate rotation: slerp with alpha clipped to a small
+                    # negative range; for stability use the start rotation
+                    # plus the inverse step toward q1 mirrored. Simplest:
+                    # slerp(q1, q0, 1 - a) for a < 0 -> 1-a > 1 (extrapolate),
+                    # but slerp typically clamps alpha. Fall back to constant
+                    # rotation = R0 for small back_n; for larger, mirror via
+                    # axis-angle. Simplest robust choice: hold rotation at R0.
+                    Ti = np.eye(4, dtype=np.float64)
+                    Ti[:3,:3] = R0
+                    Ti[:3,3] = ti
+                    back_Ts.append(Ti)
+                seg_frames.extend(back_frames)
+                seg_Ts.extend(back_Ts)
+                print(f"  back-extrapolated {back_n} frames "
+                      f"[{back_frames[0]}..{back_frames[-1]}] before f_start={f_start} "
+                      f"(target_id={target_id})")
 
     # --- Interpolate between available keyframes from start_i -> last_valid_i ---
     idx = start_i
@@ -218,6 +310,15 @@ def main():
         action="store_true",
         help="If set, end_name may not exist; interpolate until last available pose then hold.",
     )
+    ap.add_argument(
+        "--interpolate_back",
+        type=int,
+        default=0,
+        help="When start_name doesn't match exactly and the resolved start "
+             "frame is later than the requested one, prepend up to this many "
+             "linearly-extrapolated poses backward toward target_id. "
+             "Default 0 (no back-extrapolation).",
+    )
     args = ap.parse_args()
 
     parser = Parser(
@@ -233,10 +334,19 @@ def main():
     print(f"[outlier detection] {len(outlier_indices)}/{len(camtoworlds)} poses flagged "
           f"(threshold={thr:.4f})")
 
-    start_end_frames = json.load(open(args.il_start_end_frames_path, 'r'))
+    start_end_frames_raw = json.load(open(args.il_start_end_frames_path, 'r'))
     start_end_list = []
-    for key in start_end_frames.keys():
-        start_end_list.extend([start_end_frames[key][0], start_end_frames[key][1]])
+    demo_bounds_list = []   # (demo_lo, demo_hi) per segment, half-open
+    for key in start_end_frames_raw.keys():
+        entry = start_end_frames_raw[key]
+        start_end_list.extend([entry[0], entry[1]])
+        if len(entry) >= 4:
+            demo_lo_k = int(entry[2])
+            demo_hi_k = int(entry[3])
+        else:
+            demo_lo_k = -10**9
+            demo_hi_k = 10**9
+        demo_bounds_list.append((demo_lo_k, demo_hi_k))
     start_end_frames = start_end_list
 
     image_names = np.array(parser.image_names, dtype=object)
@@ -259,6 +369,7 @@ def main():
             start_name = str(start_name).zfill(6) + ".png"
             end_name = str(start_end_frames[2 * seg_idx + 1]).zfill(6) + ".png"
 
+        demo_lo_seg, demo_hi_seg = demo_bounds_list[seg_idx]
         seg_frames, seg_Ts, start_i, end_i, last_valid_i, desired_end_frame = build_dense_segment(
             image_names=image_names,
             camtoworlds=camtoworlds,
@@ -267,6 +378,9 @@ def main():
             end_name=end_name,
             outlier_indices=outlier_indices,
             interpolate_to_end=args.interpolate_to_end,
+            demo_lo=demo_lo_seg,
+            demo_hi=demo_hi_seg,
+            interpolate_back=args.interpolate_back,
         )
         if len(seg_frames) == 0:
             print(f"[INFO] Skipping segment {seg_idx} with start_name={start_name}, end_name={end_name}")
