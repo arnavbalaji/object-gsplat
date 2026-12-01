@@ -7,7 +7,24 @@ import imageio.v2 as imageio
 import numpy as np
 import torch
 from PIL import Image
-from pycolmap import SceneManager
+# single-env: this Parser needs the scene-manager pycolmap (SceneManager), but the
+# env's default pycolmap is conda-forge (Reconstruction, no SceneManager). Prepend the
+# pure-python scene-manager copy so gsplat/interp get SceneManager; filter/vggt/sim3 run
+# in separate processes that don't import this module, so they keep conda-forge pycolmap.
+import sys as _sm_sys
+_sm_sys.path.insert(0, "/data-local/arnavb21/scene_manager_pycolmap")
+# ★ TWO DIFFERENT PACKAGES ARE BOTH CALLED `pycolmap` (found 2026-10-19).
+#   - the official COLMAP bindings (compiled): provide Reconstruction/Image/Camera. Used by
+#     estimate_sim3_from_cameras.py, object_registration_utils/filter_frames.py and ~10 others.
+#   - a small pure-python package: provides SceneManager. Used by gsplat's COLMAP dataset
+#     loader (this file) and sim3_utils/plot_sparse_model.py.
+#   They cannot both own the import name, and a single environment needs BOTH. The pure-python
+#   one is vendored as `pycolmap_scene`; try the plain name first so this still works in an
+#   environment that only has that flavour.
+try:
+    from pycolmap import SceneManager
+except ImportError:
+    from pycolmap_scene import SceneManager
 from tqdm import tqdm
 from typing_extensions import assert_never
 
