@@ -11,8 +11,6 @@ from PIL import Image
 # env's default pycolmap is conda-forge (Reconstruction, no SceneManager). Prepend the
 # pure-python scene-manager copy so gsplat/interp get SceneManager; filter/vggt/sim3 run
 # in separate processes that don't import this module, so they keep conda-forge pycolmap.
-import sys as _sm_sys
-_sm_sys.path.insert(0, "/data-local/arnavb21/scene_manager_pycolmap")
 # ★ TWO DIFFERENT PACKAGES ARE BOTH CALLED `pycolmap` (found 2026-10-19).
 #   - the official COLMAP bindings (compiled): provide Reconstruction/Image/Camera. Used by
 #     estimate_sim3_from_cameras.py, object_registration_utils/filter_frames.py and ~10 others.
